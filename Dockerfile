@@ -1,15 +1,17 @@
 FROM python:3.13-slim
+COPY --from=ghcr.io/astral-sh/uv:0.9.15 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY pyproject.toml uv.lock ./
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN uv sync --locked --no-dev --no-cache --python /usr/local/bin/python
 
-COPY . .
+COPY main.py helper.py settings.py shared.py ./
+COPY utils/ ./utils/
 
 RUN mkdir -p /app/data
 
 WORKDIR /app/data
 
-CMD ["python", "/app/main.py"]
+CMD ["/app/.venv/bin/python", "/app/main.py"]

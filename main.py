@@ -1,100 +1,168 @@
+import argparse
+import asyncio
 import logging
-import sys
 import threading
 import time
 import os
 from pathlib import Path
+from signal import Signals
 
 import discord
 import dotenv
+from discord import app_commands
 from discord.ext import commands
-from helper import CloudflareHelper
+from psygnal import SignalGroup, Signal
+
+from helpers.cf_helper import CloudflareHelper
+from helpers.plugins import PluginManager
+from modules.logger import get_colorful_handler
+
 
 class DiscordServer(threading.Thread):
-    def __init__(self, daemon=False, **kwargs):
-        threading.Thread.__init__(self, daemon=daemon, **kwargs)
-        self.intents = discord.Intents.default()
-        self.intents.message_content = True
-        self.client = discord.Client(intents=self.intents)
+    def __init__(self, *, daemon: bool | None = None) -> None:
+        super().__init__(daemon=daemon)
+        self.logger = logging.getLogger("ServerWind.Bot")
+        self.intents = discord.Intents.default() | discord.Intents(message_content=True)
         self.token = os.getenv("DISCORD_TOKEN")
 
-        self.bot = commands.Bot(command_prefix="!", intents=self.intents)
-
+        self.client = commands.Bot(command_prefix="/", intents=self.intents)
+        self.bot = self.client
         self.commands = {}
+
+        # async
+        self._sync_loop: asyncio.AbstractEventLoop | None = None
+
+        self.signals = self.Signals()
+        self.signals.sync_commands.connect(self.request_sync)
 
         @self.client.event
         async def on_ready():
-            print(f'Logged in as {self.client.user}')
+            self.logger.info(f'Logged in as {self.client.user}')
 
-        @self.client.event
-        async def on_message(message):
-            if message.author == self.client.user:
-                return
+            self._sync_loop = asyncio.get_running_loop()
+            await self.sync_commands()
 
-            if message.content.startswith('/test'):
-                await message.channel.send(f'Hello, {message.author.name}!')
+        @self.bot.tree.error
+        async def on_app_command_error(interaction, error):
+            self.logger.error(
+                "Application command failed",
+                exc_info=error
+            )
 
-            if message.content.startswith('/echo'):
-                msg = message.content[len('/echo'):]
-                await message.channel.send(msg)
-
-            if message.content.startswith('/where'):
-                if hasattr(message, 'guild'):
-                    await message.channel.send(f'You are in server {message.guild.name}')
-                else:
-                    await message.channel.send(f'You are in private chat.')
-
-            if message.content.startswith('/help'):
-                msg = "Commands:\n"
-                for command in self.commands:
-                    msg += f'- {command}: {self.commands[command].get('help') if self.commands[command].get('help') else "A command"}\n'
-
-                await message.channel.send(
-                    msg
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Internal server error.",
+                    ephemeral=True
+                )
+            else:
+                await interaction.followup.send(
+                    "Internal server error.",
+                    ephemeral=True
                 )
 
-            for command in self.commands:
-                if message.content.startswith(command):
-                    await self.commands[command].get("func")(self.client, message)
+        @self.bot.tree.command(
+            name="hello",
+            description="Send a greeting"
+        )
+        async def on_hello_command(interaction: discord.Interaction):
+            await interaction.response.send_message(
+                f'Hello, {interaction.user.name}!',
+                ephemeral=True
+            )
 
-    def handle_command(self, command_prefix, help=None):
-        def decorator(func):
-            self.commands[command_prefix] = {
-                "func": func,
-                "help": help
-            }
+        @self.bot.tree.command(
+            name="echo",
+            description="Send an echo message"
+        )
+        @app_commands.describe(
+            msg="The message you want to echo"
+        )
+        async def on_echo_command(interaction: discord.Interaction, msg: str):
+            await interaction.response.send_message(
+                msg,
+                ephemeral=True
+            )
 
-            def inner(*args, **kwargs):
-                return func(*args, **kwargs)
+        @self.bot.tree.command(
+            name="where",
+            description="Send a message about where you are"
+        )
+        async def on_where_command(interaction: discord.Interaction):
+            if hasattr(interaction, 'guild'):
+                await interaction.response.send_message(f'You are in server {interaction.guild.name}')
+            else:
+                await interaction.response.send_message(f'You are in private chat.')
 
-            return inner
+        @self.bot.tree.command(
+            name="help",
+            description="List all available commands"
+        )
+        async def on_help_command(interaction: discord.Interaction):
+            embed = discord.Embed(
+                title="Available Commands",
+                color=discord.Color.blue()
+            )
 
-        return decorator
+            for command in self.bot.tree.walk_commands():
+                if isinstance(command, app_commands.Group):
+                    continue
+
+                if command.guild_only and interaction.guild is None:
+                    continue
+
+                embed.add_field(
+                    name=f"/{command.qualified_name}",
+                    value=command.description,
+                    inline=False
+                )
+
+            await interaction.response.send_message(
+                embed=embed,
+                ephemeral=True
+            )
+            await interaction.response.send_message(
+                "This is a stub of the old help command. You can just type \"/\" to browse all available commands."
+            )
+
+    class Signals(SignalGroup):
+        sync_commands = Signal()
+
+    def request_sync(self):
+        loop = self._sync_loop
+
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self.sync_commands(), loop
+            )
+
+    async def sync_commands(self):
+        self.logger.info("Registering command handlers...")
+        synced = await self.bot.tree.sync()
+        self.logger.info(f"Synced {len(synced)} commands")
 
     def run(self):
         if self.token is None:
             raise Exception('Discord bot token is required. Place it (DISCORD_TOKEN) in .env file.')
 
-        self.client.run(self.token)
+        self.client.run(self.token, log_handler=None)
 
         while True:
             time.sleep(1)
 
-
 class App:
     def __init__(self):
         self.logger = logging.getLogger('ServerWind.Main')
-        self.logger.setLevel(logging.INFO)
-        formatter = logging.Formatter('[%(asctime)s][%(name)s]: %(message)s')
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(formatter)
-        self.logger.addHandler(sh)
 
         self.dc_server = DiscordServer(daemon=True)
-        self.cf_helper = CloudflareHelper(self.dc_server)
+        self.cf_helper = CloudflareHelper(self, self.dc_server)
+
+        self.plugin_manager = PluginManager(self)
 
     def main(self):
-        self.logger.info("WorkDir: {}".format(os.getcwd()))
+        self.logger.info("Working directory: {}".format(os.getcwd()))
+
+        # self.plugin_manager.load_plugins()
+
         try:
             while self.dc_server.is_alive():
                 time.sleep(1)
@@ -112,14 +180,9 @@ class App:
         self.logger.info("Starting CF helper...")
         self.cf_helper.start()
 
-        self.logger.info("Registering command handlers...")
-        @self.dc_server.handle_command("/userinfo")
-        async def userinfo(client, message):
-            await message.channel.send("unfinished")
-
-        @self.dc_server.handle_command("/info")
-        async def info(client, message):
-            await message.channel.send(f"My name is {client.user.name}\n")
+    @property
+    def config_dir(self) -> Path:
+        return Path.cwd() / "config"
 
     def on_shutdown(self):
         pass
@@ -131,6 +194,16 @@ class App:
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--debug', action='store_true', help='Enable debug mode')
+
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        handlers=[get_colorful_handler()],
+    )
+
     try:
         dotenv.load_dotenv(Path.cwd() / ".env")
     except Exception:

@@ -1,1 +1,6 @@
 /.env
+/.venv/
+/.idea/
+/config/cf.yaml
+__pycache__/
+*.py[cod]

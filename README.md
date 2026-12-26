@@ -2,7 +2,8 @@
 
 
 ## Installation
-##### Python 3.12 (or newer), git, and uv is required
+Install Git and [uv](https://docs.astral.sh/uv/). ServerWind supports Python 3.12 or newer.
+For local development, uv uses Python 3.14.1 from `.python-version` and downloads it if needed.
 
 ### Clone repository
 ```
@@ -16,18 +17,28 @@ git clone https://github.com/WeiDnite1222/ServerWind.git
 ### Configure virtual environment and install dependencies
 
 ```
-uv python pin 3.12.10
-uv pip install -r requirements.txt
+cd ServerWind
+uv sync --locked
 ```
 
 ## Usage
 
-### Create .env file
+### Create `.env` file
 
 ```
 DISCORD_TOKEN="YOUR-TOKEN-HERE"
 ```
 Replace `YOUR-TOKEN-HERE` to your Discord bot token.
+
+### Start the tool
+
+From the repository root, run the following command or use `./start.sh` on Unix.
+
+```sh
+uv run --locked python main.py
+```
+
+Use `uv add` and `uv remove` to manage dependencies. Commit both `pyproject.toml` and `uv.lock` when dependencies change.
 
 ### Use CF DDNSUpdater
 

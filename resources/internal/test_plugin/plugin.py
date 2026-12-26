@@ -7,8 +7,8 @@ def start(ctx):
     helpers = ctx.get_api("helpers.statuses")
     plugins = ctx.get_api("plugins.statuses")
 
-    @bot.tree.command(name="plugin_test", description="Check ServerWind plugin APIs (bot owner only)")
-    async def plugin_test(interaction: discord.Interaction):
+    @bot.tree.command(name="plugin_state", description="Check ServerWind plugin APIs (bot owner only)")
+    async def plugin_state(interaction: discord.Interaction):
         if not await bot.is_owner(interaction.user):
             await interaction.response.send_message("Permission denied.", ephemeral=True)
             return
@@ -23,7 +23,7 @@ def start(ctx):
         )
 
     def cleanup():
-        if bot.tree.get_command(plugin_test.name) is plugin_test:
-            bot.tree.remove_command(plugin_test.name)
+        if bot.tree.get_command(plugin_state.name) is plugin_state:
+            bot.tree.remove_command(plugin_state.name)
 
     ctx.on_cleanup(cleanup)

@@ -50,7 +50,9 @@ Open 'config/cf.yaml' and replace some values.
 allowedBroadcastServer: []
 cfSecret: YOUR-CF-SECRET-KEY # Replace to your cf secret token
 doIPCheckInterval: 600 # Next IP check interval (sec)
-doUpdate: true # set it to true to enable updater
+timeout: 10 # Positive timeout in seconds for each HTTP connection and read
+refreshDDNSWhenStartup: true # Refresh once on startup, independently of doUpdate
+doUpdate: true # Update on IP changes and retry failed updates at the next IP check
 domains: [] # subdomains that you want auto-update (Example: { "name": "www.example.com", "proxied": true })
 zone: null # zone of your domain name (such as example.com)
 ddnsBroadcastCode: code-here # IMPORTANT: Replace it that only you know

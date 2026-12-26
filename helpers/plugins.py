@@ -9,14 +9,15 @@ import ast
 import importlib
 import re
 import sys
-from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from hashlib import sha256
 from importlib.machinery import ModuleSpec
 from importlib.util import spec_from_file_location
 from logging import Logger
 from pathlib import Path
 from typing import Callable, Any, Protocol
+
+from modules.shared import SimpleSettings
 
 try:
     import tomllib
@@ -97,12 +98,6 @@ def find_instance_by_path(root, name: str) -> Any:
         current = get_attribute(current, part)
 
     return current
-
-
-@dataclass
-class PluginSettings:
-    enabled: list[str] = field(default_factory=list)
-    is_plugin_warning_shown: bool = False
 
 
 def _child_logger(parent: Logger, name: str) -> DiscordLogger:
@@ -237,8 +232,9 @@ class PluginHook:
 
 
 class PluginManager:
-    def __init__(self, app):
+    def __init__(self, app, config: SimpleSettings):
         self.app = app
+        self.config = config
         self.logger = _child_logger(app.logger, "plugins")
         self.plugins: list[Plugin] = []
         self.initiated = False
@@ -299,44 +295,40 @@ class PluginManager:
                 if custom_tags:
                     plugin.update_tags(custom_tags)
 
-    def enable_internal_plugins(self):
-        """
-        Enable plugins that loaded in internal directory
-        If the _settings is default value (first use or config reset), enable
-         all internal plugins (add to "enabled" setting and enable plugin),
-         otherwise is enable internal plugins that is existing in the setting. (Considers
-         other plugins as disabled) 
-        """
+    def _save_plugin_config(self, **changes):
+        previous = self.config.copy()
+        self.config["plugin"] = {**self.config.get("plugin", {}), **changes}
         try:
-            settings = self.app.settings_manager.get("plugins", PluginSettings)
-            is_default = bool(settings.is_plugin_warning_shown) == False
-            enabled = set(settings.enabled)
-        except Exception as e:
-            self._show_error(f"Failed to read plugin _settings status: {e}", e)
-            self.signals.plugins_loaded.emit()
-            return
+            self.config.save()
+        except Exception:
+            self.config.replace(previous)
+            raise
 
-        internals = [p for p in self.plugins if p.get_tag("internal") == True]
+    def enable_internal_plugins(self):
+        """Enable internal plugins by default only on first use."""
+        settings = self.config.get("plugin", {})
+        first_run = not settings.get("initiated", False)
+        enabled = set(settings.get("enabled", []))
+        internals = [p for p in self.plugins if p.get_tag("internal")]
 
-        if is_default:
-            # Enable all internal plugins
-            for plugin in internals:
-                self.set_plugin_enabled(plugin, True)
-                self.logger.info(f"Internal plugin \"{plugin.id}\" is enabled by default.")
-        else:
-            # Enable plugins that existing in the "enabled" setting
-            enabled_plugins = [p for p in self.plugins if p.id in enabled]
+        initialized = False
+        for plugin in internals:
+            if first_run or f"{plugin.group}:{plugin.id}" in enabled:
+                if self.set_plugin_enabled(plugin, True):
+                    initialized = True
 
-            for p in enabled_plugins:
-                self.set_plugin_enabled(p, True)      
+        if first_run and initialized:
+            try:
+                self._save_plugin_config(initiated=True)
+            except Exception as e:
+                self._show_error(f"Failed to save plugin initialization status: {e}", e)
 
     def load_plugins(self):
         if self._updating_plugin_state:
             return
 
         try:
-            settings = self.app.settings_manager.get("plugins", PluginSettings)
-            enabled_ids = set(settings.enabled)
+            enabled_ids = set(self.config.get("plugin", {}).get("enabled", []))
         except Exception as e:
             self._show_error(f"Failed to read plugin enabled states: {e}", e)
             self.signals.plugins_loaded.emit()
@@ -411,33 +403,24 @@ class PluginManager:
 
         self._updating_plugin_state = plugin
         was_enabled = plugin.enabled
-        previous_settings = None
-        settings_changed = False
         try:
-            settings_manager = self.app.settings_manager
-            previous_settings = deepcopy(settings_manager.get("plugins", PluginSettings))
+            previous_enabled = self.config.get("plugin", {}).get("enabled", [])
             plugin_id = f"{plugin.group}:{plugin.id}"
             success = self.enable_plugin(plugin) if enabled else self.disable_plugin(plugin)
 
             if not success:
                 return False
 
-            if (plugin_id in previous_settings.enabled) == enabled:
+            if (plugin_id in previous_enabled) == enabled:
                 return True
 
-            enabled_ids = [value for value in previous_settings.enabled if value != plugin_id]
+            enabled_ids = [value for value in previous_enabled if value != plugin_id]
             if enabled:
                 enabled_ids.append(plugin_id)
 
-            updated_settings = deepcopy(previous_settings)
-            updated_settings.enabled = enabled_ids
-            settings_manager.set("plugins", updated_settings)
-            settings_changed = True
-            settings_manager.save()
+            self._save_plugin_config(enabled=enabled_ids)
             return True
         except Exception as e:
-            if settings_changed:
-                self.app.settings_manager.set("plugins", previous_settings)
 
             # Keep runtime and stored preference consistent if writing fails.
             if plugin.enabled != was_enabled:

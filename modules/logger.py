@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import sys
 
@@ -7,26 +6,40 @@ from colorlog import ColoredFormatter
 
 
 class DiscordLogger(logging.Logger):
-    def info(self, msg, *args, interaction: discord.Interaction | None = None, stacklevel: int = 1, **kwargs) -> None:
+    def info(self, msg, *args,
+             interaction: discord.Interaction | None = None,
+             stacklevel: int = 1,
+             no_dc: bool = False,
+             **kwargs) -> None:
         kwargs["interaction"] = interaction
+        kwargs["no_dc"] = no_dc
         super().info(msg, *args, stacklevel=stacklevel + 1, **kwargs)
 
-    def warning(self, msg, *args, interaction: discord.Interaction | None = None, stacklevel: int = 1, **kwargs) -> None:
+    def warning(self, msg, *args, interaction: discord.Interaction | None = None,
+                no_dc: bool = False,
+                stacklevel: int = 1, **kwargs) -> None:
         kwargs["interaction"] = interaction
+        kwargs["no_dc"] = no_dc
         super().warning(msg, *args, stacklevel=stacklevel + 1, **kwargs)
 
-    def error(self, msg, *args, interaction: discord.Interaction | None = None, stacklevel: int = 1, **kwargs) -> None:
+    def error(self, msg, *args, interaction: discord.Interaction | None = None,
+              no_dc: bool = False,
+              stacklevel: int = 1, **kwargs) -> None:
         kwargs["interaction"] = interaction
+        kwargs["no_dc"] = no_dc
         super().error(msg, *args, stacklevel=stacklevel + 1, **kwargs)
 
     def _log(
             self, level, msg, args,
             exc_info=None, extra=None,
-            stack_info=False, stacklevel=1,
+            stack_info=False,
+            stacklevel=1,
+            no_dc: bool = False,
             interaction: discord.Interaction | None = None
     ):
         extra = dict(extra or {})
         extra["interaction"] = interaction
+        extra["no_dc"] = no_dc or extra.get("no_dc", False)
 
         super()._log(
             level, msg, args,
@@ -35,47 +48,6 @@ class DiscordLogger(logging.Logger):
             stack_info=stack_info,
             stacklevel=stacklevel + 1
         )
-
-
-class DCHandler(logging.Handler):
-    def __init__(self, helper):
-        super().__init__()
-        self.helper = helper
-
-    def emit(self, record):
-        try:
-            content = self.format(record)
-            interaction: discord.Interaction | None = getattr(record, "interaction", None)
-            loop = self.helper.dc.client.loop
-
-            if interaction is not None:
-                if record.levelno >= logging.ERROR:
-                    coro = self.helper.show_dc_error(
-                        interaction, record.getMessage()
-                    )
-                else:
-                    coro = interaction.followup.send(content)
-
-                asyncio.run_coroutine_threadsafe(coro, loop)
-                return
-
-            for server_name, channels in self.helper.allowed_broadcast_channels.items():
-                for ch_id in channels:
-                    channel = self.helper.dc.client.get_channel(ch_id)
-
-                    if channel is None:
-                        continue
-
-                    guild = getattr(channel, "guild", None)
-                    if guild is None or guild.name != server_name:
-                        continue
-
-                    asyncio.run_coroutine_threadsafe(
-                        channel.send(content), loop
-                    )
-
-        except Exception:
-            self.handleError(record)
 
 
 DEFAULT_FORMAT = '%(light_white)s%(asctime)s:%(light_green)s%(name)s:%(log_color)s%(levelname)s%(reset)s: %(message)s'

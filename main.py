@@ -3,9 +3,10 @@ import asyncio
 import logging
 import sys
 import threading
-import time
 import os
+from concurrent.futures import Future
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Callable
 
 import discord
@@ -15,7 +16,7 @@ from discord.ext import commands
 from psygnal import SignalGroup, Signal
 
 from helpers.cf_helper import CloudflareHelper
-from helpers.plugins import PluginManager
+from helpers.plugins import Plugin, PluginManager
 from modules.logger import get_colorful_handler
 from modules.shared import Helper, DCBaseTools, SimpleSettings
 
@@ -35,6 +36,8 @@ class DiscordServer(threading.Thread, DCBaseTools):
         # async
         self._sync_loop: asyncio.AbstractEventLoop | None = None
         self._sync_lock = asyncio.Lock()
+        self._plugin_event_lock = threading.Lock()
+        self._pending_plugin_events = []
 
         self.signals = self.Signals()
         self.signals.sync_commands.connect(self.request_sync)
@@ -44,7 +47,11 @@ class DiscordServer(threading.Thread, DCBaseTools):
         async def on_ready():
             self.logger.info(f'Logged in as {self.client.user}')
 
-            self._sync_loop = asyncio.get_running_loop()
+            with self._plugin_event_lock:
+                self._sync_loop = asyncio.get_running_loop()
+                pending, self._pending_plugin_events = self._pending_plugin_events, []
+            for event in pending:
+                self.bot.dispatch(*event)
             await self.sync_commands()
 
         @self.bot.tree.error
@@ -127,6 +134,35 @@ class DiscordServer(threading.Thread, DCBaseTools):
                 embed=embed,
                 ephemeral=True
             )
+
+        @self.bot.tree.command(name="plugin", description="Enable or disable a plugin (bot owner only)")
+        @app_commands.describe(plugin="Plugin ID (group:id)", enabled="Enable or disable the plugin")
+        async def on_plugin_command(interaction: discord.Interaction, plugin: str, enabled: bool):
+            if not await self.bot.is_owner(interaction.user):
+                await self.show_dc_error(interaction, "Permission denied.")
+                return
+
+            await interaction.response.defer(ephemeral=True)
+            message = await self.app.request_plugin_change(plugin, enabled)
+            await interaction.followup.send(message, ephemeral=True)
+
+        @on_plugin_command.autocomplete("plugin")
+        async def plugin_choices(interaction: discord.Interaction, current: str):
+            if not await self.bot.is_owner(interaction.user):
+                return []
+
+            choices = []
+            for item in self.app.plugin_manager.plugins.copy():
+                key = f"{item.group}:{item.id}"
+                if current.casefold() not in f"{key} {item.name}".casefold() or len(key) > 100:
+                    continue
+
+                state = "enabled" if item.enabled else "disabled"
+                choices.append(app_commands.Choice(name=f"[{state}] {key}"[:100], value=key))
+                if len(choices) == 25:
+                    break
+
+            return choices
 
         @self.bot.tree.command(
             name="restart",
@@ -234,6 +270,19 @@ class DiscordServer(threading.Thread, DCBaseTools):
     class Signals(SignalGroup):
         sync_commands = Signal()
 
+    def dispatch_plugin_event(self, name: str, *args):
+        """Deliver startup events on first ready and later events on the bot loop."""
+        with self._plugin_event_lock:
+            loop = self._sync_loop
+            if loop is None:
+                self._pending_plugin_events.append((name, *args))
+                return
+
+        if loop.is_running():
+            loop.call_soon_threadsafe(self.bot.dispatch, name, *args)
+            if not self.app.plugin_manager.is_loading:
+                self.signals.sync_commands.emit()
+
     def request_sync(self):
         loop = self._sync_loop
 
@@ -285,14 +334,68 @@ class App:
         self._shutting_down = threading.Event()
 
         # Plugin support
+        self._plugin_requests: SimpleQueue[tuple[str, bool, Future[str]]] = SimpleQueue()
         self.plugin_manager = PluginManager(self, config=self.config)
+        self.plugin_manager.signals.plugins_loaded.connect(self.on_plugins_loaded)
+        self.plugin_manager.signals.plugin_state_changed.connect(self.on_plugin_state_changed)
+
+    def on_plugins_loaded(self):
+        if not self._shutting_down.is_set():
+            self.logger.info("Loaded %d plugins", len(self.plugin_manager.plugins))
+            self.dc_server.dispatch_plugin_event("plugins_loaded")
+
+    def on_plugin_state_changed(self, plugin: Plugin):
+        if not self._shutting_down.is_set():
+            self.logger.info("Plugin %s:%s enabled=%s", plugin.group, plugin.id, plugin.enabled)
+            self.dc_server.dispatch_plugin_event("plugin_state_changed", plugin)
+
+    async def request_plugin_change(self, key: str, enabled: bool) -> str:
+        # Plugin entry points must run on the App thread, not the Discord loop.
+        result = Future()
+        with self._helper_lock:
+            if self._shutting_down.is_set():
+                return "Server is shutting down."
+
+            self._plugin_requests.put((key, enabled, result))
+
+        return await asyncio.wrap_future(result)
+
+    def _change_plugin(self, key: str, enabled: bool) -> str:
+        matches = [p for p in self.plugin_manager.plugins if f"{p.group}:{p.id}" == key]
+
+        if not matches:
+            return "Plugin not found. Select a plugin from the suggestions."
+
+        if len(matches) > 1:
+            return "Duplicate plugin ID. Resolve the conflict before changing its state."
+
+        plugin = matches[0]
+        state = "enabled" if enabled else "disabled"
+        saved = key in self.config["plugin"].get("enabled", [])
+
+        if plugin.enabled == enabled and saved == enabled:
+            return f"Plugin `{key}` is already {state}."
+
+        if not self.plugin_manager.set_plugin_enabled(plugin, enabled):
+            return f"Failed to change plugin `{key}`. Check the server logs."
+
+        return f"Plugin `{key}` {state}."
 
     def main(self):
         self.logger.info("Working directory: {}".format(os.getcwd()))
 
         try:
-            while self.dc_server.is_alive():
-                time.sleep(1)
+            while self.dc_server.is_alive() and not self._shutting_down.is_set():
+                try:
+                    key, enabled, result = self._plugin_requests.get(timeout=0.5)
+                except Empty:
+                    continue
+
+                if result.set_running_or_notify_cancel():
+                    try:
+                        result.set_result(self._change_plugin(key, enabled))
+                    except Exception as error:
+                        result.set_exception(error)
         except KeyboardInterrupt:
             self.logger.warning('User interrupted.')
         finally:
@@ -300,6 +403,8 @@ class App:
 
     def on_startup(self):
         self.logger.info("SeverHelper starting...")
+
+        self.plugin_manager.signals.load_plugins.emit()
 
         self.logger.info("Starting Discord server...")
         self.dc_server.start()
@@ -317,8 +422,9 @@ class App:
         if not self.start_helper("cloudflare-helper"):
             self.logger.error("Failed to start Cloudflare helper.")
 
-        # Plugins
-        self.plugin_manager.load_plugins()
+    @property
+    def data_dir(self) -> Path:
+        return Path.cwd() / "data"
 
     @property
     def config_dir(self) -> Path:
@@ -337,7 +443,16 @@ class App:
         return self.resources_dir / "internal"
 
     def on_shutdown(self):
-        self._shutting_down.set()
+        with self._helper_lock:
+            self._shutting_down.set()
+            while not self._plugin_requests.empty():
+                _, _, result = self._plugin_requests.get_nowait()
+                if result.set_running_or_notify_cancel():
+                    result.set_result("Server is shutting down.")
+
+        if not self.plugin_manager.shutdown_plugins():
+            self.logger.error("Some plugins failed to shut down.")
+
         with self._helper_lock:
             helpers = list(self.helpers.items())
 

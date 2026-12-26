@@ -237,6 +237,7 @@ class PluginManager:
         self.config = config
         self.logger = _child_logger(app.logger, "plugins")
         self.plugins: list[Plugin] = []
+        self.is_loading = False
         self.initiated = False
         self._apis: dict[str, Callable] = {}
         self._updating_plugin_state: Plugin | None = None
@@ -324,14 +325,21 @@ class PluginManager:
                 self._show_error(f"Failed to save plugin initialization status: {e}", e)
 
     def load_plugins(self):
-        if self._updating_plugin_state:
+        if self.is_loading or self._updating_plugin_state:
             return
 
+        self.is_loading = True
+        try:
+            self._load_plugins()
+        finally:
+            self.is_loading = False
+        self.signals.plugins_loaded.emit()
+
+    def _load_plugins(self):
         try:
             enabled_ids = set(self.config.get("plugin", {}).get("enabled", []))
         except Exception as e:
             self._show_error(f"Failed to read plugin enabled states: {e}", e)
-            self.signals.plugins_loaded.emit()
             return
 
         plugins_dir: Path = self.app.plugins_dir
@@ -339,7 +347,6 @@ class PluginManager:
         enabled_ids.update(f"{plugin.group}:{plugin.id}" for plugin in self.plugins if plugin.enabled)
 
         if not self.shutdown_plugins():
-            self.signals.plugins_loaded.emit()
             return
 
         self.plugins.clear()
@@ -354,8 +361,6 @@ class PluginManager:
         for plugin in self.plugins:
             if f"{plugin.group}:{plugin.id}" in enabled_ids:
                 self.enable_plugin(plugin)
-
-        self.signals.plugins_loaded.emit()
 
     def _init_plugin_entry(self, plugin: Plugin) -> bool:
         # For current state, the plugin manager only supports init plugin entry in main thread

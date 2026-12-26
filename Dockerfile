@@ -7,11 +7,11 @@ COPY pyproject.toml uv.lock ./
 
 RUN uv sync --locked --no-dev --no-cache --python /usr/local/bin/python
 
-COPY main.py helper.py settings.py shared.py ./
-COPY utils/ ./utils/
-
-RUN mkdir -p /app/data
+COPY main.py constant.py ./
+COPY helpers/*.py ./helpers/
+COPY modules/*.py ./modules/
 
 WORKDIR /app/data
+COPY resources/ ./resources/
 
 CMD ["/app/.venv/bin/python", "/app/main.py"]

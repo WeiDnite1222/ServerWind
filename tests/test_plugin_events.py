@@ -32,6 +32,24 @@ class PluginEventTests(unittest.IsolatedAsyncioTestCase):
             encoding="utf-8"
         )
 
+    async def test_plugin_can_use_host_apis_at_startup(self):
+        entry = self.app.internal_plugins_dir / "demo" / "demo.py"
+        entry.write_text(
+            'def start(ctx):\n'
+            '    bot = ctx.get_api("discord.get_bot")()\n'
+            '    bot.demo_version = ctx.get_api("app.version")()\n'
+            '    ctx.get_api("discord.request_sync")()\n',
+            encoding="utf-8"
+        )
+        self.manager.load_plugins()
+        api = self.manager.get_api
+        self.assertTrue(self.dc.bot.demo_version)
+        self.assertIn("plugins.statuses", api("launcher.apis.list")())
+        self.assertEqual(api("plugins.statuses")(), {"core:demo": True})
+        self.assertEqual(api("helpers.statuses")(), {})
+        self.assertFalse(api("helpers.is_running")("missing"))
+        self.assertIsNone(api("helpers.get_ready")("missing"))
+
     async def test_owner_can_toggle_and_persist_plugin(self):
         self.manager.load_plugins()
         command = self.dc.bot.tree.get_command("plugin")

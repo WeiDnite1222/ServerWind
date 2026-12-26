@@ -1,0 +1,7 @@
+group = "serverwind"
+id = "test"
+name = "ServerWind Test Plugin"
+version = "1.0.0"
+api_version = ">=0.0.4,<0.1"
+entrypoint = "plugin.py:start"
+description = "Check plugin APIs and Discord command registration with /plugin_test."

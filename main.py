@@ -15,6 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 from psygnal import SignalGroup, Signal
 
+from constant import PROJECT_VERSION
 from helpers.cf_helper import CloudflareHelper
 from helpers.plugins import Plugin, PluginManager
 from modules.logger import get_colorful_handler
@@ -336,8 +337,22 @@ class App:
         # Plugin support
         self._plugin_requests: SimpleQueue[tuple[str, bool, Future[str]]] = SimpleQueue()
         self.plugin_manager = PluginManager(self, config=self.config)
+        self._register_plugin_apis()
         self.plugin_manager.signals.plugins_loaded.connect(self.on_plugins_loaded)
         self.plugin_manager.signals.plugin_state_changed.connect(self.on_plugin_state_changed)
+
+    def _register_plugin_apis(self):
+        register = self.plugin_manager.register_api
+        register("app.version", lambda: PROJECT_VERSION)
+        register("discord.get_bot", lambda: self.dc_server.bot)
+        register("discord.request_sync", self.dc_server.request_sync)
+        register("helpers.statuses", self.helper_statuses)
+        register("helpers.is_running", self.is_helper_running)
+        register("helpers.get_ready", self.get_ready_helper)
+        register("plugins.statuses", self.plugin_statuses)
+
+    def plugin_statuses(self) -> dict[str, bool]:
+        return {f"{p.group}:{p.id}": p.enabled for p in self.plugin_manager.plugins.copy()}
 
     def on_plugins_loaded(self):
         if not self._shutting_down.is_set():
